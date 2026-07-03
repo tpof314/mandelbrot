@@ -1,6 +1,7 @@
 /* ============================================================
- * Mandelbrot Set Explorer
+ * Mandelbrot Set Explorer (WebGL Version)
  * Interactive fractal viewer with smooth coloring, zoom & pan
+ * GPU-Accelerated via WebGL for 60fps rendering
  * ============================================================ */
 
 (() => {
@@ -8,18 +9,18 @@
 
     // ── Configuration ───────────────────────────────────────────
     const CONFIG = {
-        BAILOUT:          4,       // |z|² escape threshold (|z| > 2)
+        BAILOUT:          4.0,     // |z|² escape threshold
         BASE_ITERATIONS:  300,     // Starting iteration depth
-        MAX_ITERATIONS:   8000,    // Upper bound on iterations
-        ZOOM_SPEED:       1.5,     // Scroll-wheel zoom factor
-        CLICK_ZOOM:       3.0,     // Click zoom factor
-        PAN_FRACTION:     0.2,     // Arrow-key pan as fraction of view
+        MAX_ITERATIONS:   3000,    // Upper bound on WebGL loop iterations
+        ZOOM_SPEED:       1.15,    // Scroll-wheel zoom factor
+        CLICK_ZOOM:       2.0,     // Click zoom factor
+        PAN_FRACTION:     0.15,    // Arrow-key pan as fraction of view
         BASE_RANGE:       3.5,     // Visible width on real axis at zoom 1
         PALETTE_SIZE:     2048,    // Number of colours in each palette
-        COLOR_SCALE:      12,      // Palette index multiplier
+        COLOR_SCALE:      24.0,    // Palette index multiplier for texture lookup
         DEFAULT_X:       -0.5,     // Default centre (real)
         DEFAULT_Y:        0.0,     // Default centre (imaginary)
-        CLICK_THRESHOLD:  5,       // px – distinguish click from drag
+        MAX_ZOOM:         5e6,     // Capped to prevent float precision pixelation in WebGL
     };
 
     // ── Palette Definitions (key-colour stops) ──────────────────
@@ -91,9 +92,85 @@
         scepter:  { x: -1.256,    y:  0.02,    zoom: 100  },
     };
 
+    // ── GLSL Shaders ────────────────────────────────────────────
+    const VERTEX_SHADER_SOURCE = `
+        attribute vec2 a_position;
+        void main() {
+            gl_Position = vec4(a_position, 0.0, 1.0);
+        }
+    `;
+
+    const FRAGMENT_SHADER_SOURCE = `
+        precision highp float;
+
+        uniform vec2 u_resolution;
+        uniform vec2 u_center;
+        uniform float u_zoom;
+        uniform int u_max_iterations;
+        uniform sampler2D u_palette;
+        uniform float u_color_scale;
+
+        void main() {
+            float aspect = u_resolution.x / u_resolution.y;
+            float visibleWidth = ${CONFIG.BASE_RANGE.toFixed(5)} / u_zoom;
+            float visibleHeight = visibleWidth / aspect;
+
+            // Map pixel coordinates to the Complex Plane
+            vec2 c = u_center + (gl_FragCoord.xy / u_resolution - 0.5) * vec2(visibleWidth, visibleHeight);
+
+            // Cardioid optimization
+            float q = (c.x - 0.25) * (c.x - 0.25) + c.y * c.y;
+            bool inCardioid = q * (q + (c.x - 0.25)) <= 0.25 * c.y * c.y;
+            // Period-2 bulb optimization
+            bool inBulb = (c.x + 1.0) * (c.x + 1.0) + c.y * c.y <= 0.0625;
+
+            if (inCardioid || inBulb) {
+                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
+
+            vec2 z = vec2(0.0);
+            float zr2 = 0.0;
+            float zi2 = 0.0;
+            int iter = 0;
+            bool escaped = false;
+            float final_i = 0.0;
+
+            // Loop limit must be a constant in WebGL 1.0. We iterate up to a high limit
+            // and break early when we exceed the uniform limit or escape.
+            for (int i = 0; i < ${CONFIG.MAX_ITERATIONS}; i++) {
+                if (i >= u_max_iterations) {
+                    break;
+                }
+
+                float temp = zr2 - zi2 + c.x;
+                z.y = 2.0 * z.x * z.y + c.y;
+                z.x = temp;
+
+                zr2 = z.x * z.x;
+                zi2 = z.y * z.y;
+
+                if (zr2 + zi2 > ${CONFIG.BAILOUT.toFixed(5)}) {
+                    escaped = true;
+                    // Smooth color calculation: i + 1 - log2(log2(|z|))
+                    float logZn = log(zr2 + zi2) * 0.5;
+                    float nu = log(logZn / 0.6931471805599453) / 0.6931471805599453;
+                    final_i = float(i) + 1.0 - nu;
+                    break;
+                }
+            }
+
+            if (!escaped) {
+                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+            } else {
+                // Determine cyclic color index mapped to [0.0, 1.0] for the texture
+                float u = mod(final_i * u_color_scale, ${CONFIG.PALETTE_SIZE.toFixed(1)}) / ${CONFIG.PALETTE_SIZE.toFixed(1)};
+                gl_FragColor = texture2D(u_palette, vec2(u, 0.5));
+            }
+        }
+    `;
+
     // ── Palette Generator ───────────────────────────────────────
-    /** Build a Uint8Array palette of `size` RGB triplets by interpolating
-     *  between the given key-colour stops with Hermite smoothstep. */
     function generatePalette(keyColors, size) {
         const pal = new Uint8Array(size * 3);
         const n   = keyColors.length - 1;
@@ -102,7 +179,7 @@
             const segment = t * n;
             const idx     = Math.min(Math.floor(segment), n - 1);
             const f       = segment - idx;
-            const sf      = f * f * (3 - 2 * f); // smoothstep
+            const sf      = f * f * (3 - 2 * f); // Hermite smoothstep
             const c1      = keyColors[idx];
             const c2      = keyColors[idx + 1];
             const off     = i * 3;
@@ -116,14 +193,20 @@
     // ── Main Explorer Class ─────────────────────────────────────
     class MandelbrotExplorer {
         constructor() {
-            // DOM
+            // DOM Elements
             this.canvas = document.getElementById('fractal-canvas');
-            this.ctx    = this.canvas.getContext('2d');
+            
+            // Try to initialize WebGL
+            this.gl = this.canvas.getContext('webgl') || this.canvas.getContext('experimental-webgl');
+            if (!this.gl) {
+                alert('WebGL is not supported by your browser. Falling back to CPU render is not implemented.');
+                throw new Error('WebGL context acquisition failed');
+            }
 
             // View state
             this.centerX       = CONFIG.DEFAULT_X;
             this.centerY       = CONFIG.DEFAULT_Y;
-            this.zoom          = 1;
+            this.zoom          = 1.0;
             this.maxIterations = CONFIG.BASE_ITERATIONS;
 
             // Drag state
@@ -133,15 +216,13 @@
             this.dragCenterX = 0;
             this.dragCenterY = 0;
 
-            // Mouse position (for HUD)
+            // Mouse position (for HUD coordinate display)
             this.mouseX = 0;
             this.mouseY = 0;
 
-            // Render stats
+            // Rendering / Performance stats
             this.renderTime  = 0;
-            this.isRendering = false;
             this.needsRender = false;
-            this.renderRAF   = null;
 
             // Build palettes
             this.paletteKeys = Object.keys(PALETTE_DEFS);
@@ -153,24 +234,94 @@
                 );
             }
             this.activePaletteIdx = 0;
-            this.palette = this.palettes[this.paletteKeys[0]];
+            this.activePaletteName = this.paletteKeys[0];
 
-            // Kick off
-            this.init();
-        }
+            // WebGL specific objects
+            this.program = null;
+            this.paletteTextures = {};
 
-        // ─────────────────────── Init ───────────────────────────
-        init() {
+            // Initial setup
+            this.initGL();
             this.resizeCanvas();
             this.buildPaletteUI();
             this.setupEvents();
             this.scheduleRender();
         }
 
+        // ─────────────────── WebGL Setup ────────────────────────
+        initGL() {
+            const gl = this.gl;
+
+            // Compile shaders
+            const vs = this.compileShader(gl.VERTEX_SHADER, VERTEX_SHADER_SOURCE);
+            const fs = this.compileShader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SOURCE);
+
+            // Create program
+            this.program = gl.createProgram();
+            gl.attachShader(this.program, vs);
+            gl.attachShader(this.program, fs);
+            gl.linkProgram(this.program);
+
+            if (!gl.getProgramParameter(this.program, gl.LINK_STATUS)) {
+                console.error('Shader linking failed:', gl.getProgramInfoLog(this.program));
+                return;
+            }
+
+            gl.useProgram(this.program);
+
+            // Create full-screen quad geometry
+            const vertices = new Float32Array([
+                -1, -1,
+                 1, -1,
+                -1,  1,
+                -1,  1,
+                 1, -1,
+                 1,  1
+            ]);
+
+            const buffer = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+            gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+
+            const positionLocation = gl.getAttribLocation(this.program, 'a_position');
+            gl.enableVertexAttribArray(positionLocation);
+            gl.vertexAttribPointer(positionLocation, 2, gl.FLOAT, false, 0, 0);
+
+            // Create textures for all palettes
+            for (const key of this.paletteKeys) {
+                const tex = gl.createTexture();
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+                gl.texImage2D(
+                    gl.TEXTURE_2D, 0, gl.RGB, CONFIG.PALETTE_SIZE, 1, 0,
+                    gl.RGB, gl.UNSIGNED_BYTE, this.palettes[key]
+                );
+                // Clamp to edge and use linear filtering
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                this.paletteTextures[key] = tex;
+            }
+        }
+
+        compileShader(type, source) {
+            const gl = this.gl;
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                console.error('Shader compilation failed:', gl.getShaderInfoLog(shader));
+                gl.deleteShader(shader);
+                return null;
+            }
+            return shader;
+        }
+
         // ─────────────────── Canvas sizing ──────────────────────
         resizeCanvas() {
             this.canvas.width  = window.innerWidth;
             this.canvas.height = window.innerHeight;
+            this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
         }
 
         // ─────────── Coordinate helpers ─────────────────────────
@@ -178,134 +329,77 @@
         visibleHeight() { return this.visibleWidth() * (this.canvas.height / this.canvas.width); }
 
         pxToRe(px) { return this.centerX + (px / this.canvas.width  - 0.5) * this.visibleWidth(); }
-        pxToIm(py) { return this.centerY + (py / this.canvas.height - 0.5) * this.visibleHeight(); }
+        pxToIm(py) { 
+            // In WebGL, gl_FragCoord.y starts at bottom, but screen coordinate py starts at top.
+            // So we invert the y-coordinate mapping to match standard cursor/drag space.
+            const flippedY = this.canvas.height - py;
+            return this.centerY + (flippedY / this.canvas.height - 0.5) * this.visibleHeight(); 
+        }
 
-        /** Adapt iteration depth to zoom level for adequate detail. */
+        /** Adapt iteration depth dynamically to zoom level for crisp details. */
         updateIterations() {
             this.maxIterations = Math.min(
                 CONFIG.MAX_ITERATIONS,
-                Math.floor(CONFIG.BASE_ITERATIONS + 80 * Math.log2(Math.max(1, this.zoom))),
+                Math.floor(CONFIG.BASE_ITERATIONS + 150 * Math.log2(Math.max(1, this.zoom)))
             );
         }
 
         // ──────────────── Render scheduling ─────────────────────
         scheduleRender() {
-            if (this.renderRAF) cancelAnimationFrame(this.renderRAF);
-            this.renderRAF = requestAnimationFrame(() => this.render());
+            if (!this.needsRender) {
+                this.needsRender = true;
+                requestAnimationFrame(() => this.render());
+            }
         }
 
-        async render() {
-            if (this.isRendering) { this.needsRender = true; return; }
-            this.isRendering = true;
-            this.setLoading(true);
-
-            // Yield one frame so the browser can paint the loading pill
-            await new Promise(r => setTimeout(r, 4));
-
+        render() {
+            this.needsRender = false;
             const t0 = performance.now();
-            this.computeAndDraw();
-            this.renderTime = (performance.now() - t0).toFixed(0);
 
-            this.setLoading(false);
+            const gl = this.gl;
+            gl.useProgram(this.program);
+
+            // Bind uniforms
+            gl.uniform2f(gl.getUniformLocation(this.program, 'u_resolution'), this.canvas.width, this.canvas.height);
+            gl.uniform2f(gl.getUniformLocation(this.program, 'u_center'), this.centerX, this.centerY);
+            gl.uniformf = gl.uniform1f || gl.uniform1f;
+            gl.uniform1f(gl.getUniformLocation(this.program, 'u_zoom'), this.zoom);
+            gl.uniform1i(gl.getUniformLocation(this.program, 'u_max_iterations'), this.maxIterations);
+            gl.uniform1f(gl.getUniformLocation(this.program, 'u_color_scale'), CONFIG.COLOR_SCALE);
+
+            // Bind palette texture
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.paletteTextures[this.activePaletteName]);
+            gl.uniform1i(gl.getUniformLocation(this.program, 'u_palette'), 0);
+
+            // Draw full-screen quad
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            this.renderTime = (performance.now() - t0).toFixed(1);
             this.updateHUD();
-            this.isRendering = false;
-
-            if (this.needsRender) {
-                this.needsRender = false;
-                this.scheduleRender();
-            }
-        }
-
-        // ──────────────── Mandelbrot kernel ─────────────────────
-        computeAndDraw() {
-            const w = this.canvas.width;
-            const h = this.canvas.height;
-            const img = this.ctx.createImageData(w, h);
-            const buf = img.data;
-
-            const vw     = this.visibleWidth();
-            const vh     = this.visibleHeight();
-            const left   = this.centerX - vw / 2;
-            const top    = this.centerY - vh / 2;
-            const sx     = vw / w;
-            const sy     = vh / h;
-            const maxI   = this.maxIterations;
-            const pal    = this.palette;
-            const pSize  = CONFIG.PALETTE_SIZE;
-            const cScale = CONFIG.COLOR_SCALE;
-            const bail   = CONFIG.BAILOUT;
-            const LN2    = Math.LN2;
-
-            for (let py = 0; py < h; py++) {
-                const ci = top + py * sy;
-                for (let px = 0; px < w; px++) {
-                    const cr = left + px * sx;
-
-                    let zr = 0, zi = 0, zr2 = 0, zi2 = 0, i = 0;
-
-                    // ---- Cardioid / period-2 bulb check (skip points known to be in the set)
-                    const q = (cr - 0.25) * (cr - 0.25) + ci * ci;
-                    const inCardioid = q * (q + (cr - 0.25)) <= 0.25 * ci * ci;
-                    const inBulb = (cr + 1) * (cr + 1) + ci * ci <= 0.0625;
-
-                    if (!inCardioid && !inBulb) {
-                        while (zr2 + zi2 <= bail && i < maxI) {
-                            zi  = 2 * zr * zi + ci;
-                            zr  = zr2 - zi2 + cr;
-                            zr2 = zr * zr;
-                            zi2 = zi * zi;
-                            i++;
-                        }
-                    } else {
-                        i = maxI; // guaranteed in set
-                    }
-
-                    const off = (py * w + px) << 2;
-
-                    if (i === maxI) {
-                        // Inside the set → black
-                        buf[off]     = 0;
-                        buf[off + 1] = 0;
-                        buf[off + 2] = 0;
-                        buf[off + 3] = 255;
-                    } else {
-                        // Smooth iteration count
-                        const logZn  = Math.log(zr2 + zi2) * 0.5;       // ln(|z|)
-                        const nu     = Math.log(logZn / LN2) / LN2;     // log₂(log₂(|z|))
-                        const smooth = i + 1 - nu;
-
-                        let idx = Math.floor(smooth * cScale) % pSize;
-                        if (idx < 0) idx += pSize;
-                        const p = idx * 3;
-
-                        buf[off]     = pal[p];
-                        buf[off + 1] = pal[p + 1];
-                        buf[off + 2] = pal[p + 2];
-                        buf[off + 3] = 255;
-                    }
-                }
-            }
-
-            this.ctx.putImageData(img, 0, 0);
         }
 
         // ──────────────────── Zoom ──────────────────────────────
-        /** Zoom by `factor` keeping the point at pixel (px, py) fixed. */
         zoomAtPixel(factor, px, py) {
+            // Cap zoom level to prevent single-precision floating point pixelation
+            if (factor > 1.0 && this.zoom >= CONFIG.MAX_ZOOM) return;
+
             const re = this.pxToRe(px);
             const im = this.pxToIm(py);
 
             this.zoom *= factor;
+            if (this.zoom > CONFIG.MAX_ZOOM) this.zoom = CONFIG.MAX_ZOOM;
+            if (this.zoom < 0.1) this.zoom = 0.1;
 
-            // Recompute centre so (px, py) stays at the same complex coord
+            // Recompute center coordinates so the mouse point stays at the same complex coordinate
             this.centerX = re - (px / this.canvas.width  - 0.5) * this.visibleWidth();
-            this.centerY = im - (py / this.canvas.height - 0.5) * this.visibleHeight();
+            const flippedY = this.canvas.height - py;
+            this.centerY = im - (flippedY / this.canvas.height - 0.5) * this.visibleHeight();
 
             this.updateIterations();
             this.scheduleRender();
         }
 
-        /** Zoom centred on the canvas. */
         zoomCentre(factor) {
             this.zoomAtPixel(factor, this.canvas.width / 2, this.canvas.height / 2);
         }
@@ -314,7 +408,7 @@
         reset() {
             this.centerX       = CONFIG.DEFAULT_X;
             this.centerY       = CONFIG.DEFAULT_Y;
-            this.zoom          = 1;
+            this.zoom          = 1.0;
             this.maxIterations = CONFIG.BASE_ITERATIONS;
             this.scheduleRender();
         }
@@ -334,10 +428,10 @@
         updateHUD() {
             const re = this.pxToRe(this.mouseX);
             const im = this.pxToIm(this.mouseY);
-            document.getElementById('hud-re').textContent         = this.fmtCoord(re);
-            document.getElementById('hud-im').textContent         = this.fmtCoord(im);
-            document.getElementById('hud-zoom').textContent       = this.fmtZoom(this.zoom);
-            document.getElementById('hud-iterations').textContent = this.maxIterations;
+            document.getElementById('hud-re').textContent          = this.fmtCoord(re);
+            document.getElementById('hud-im').textContent          = this.fmtCoord(im);
+            document.getElementById('hud-zoom').textContent        = this.fmtZoom(this.zoom);
+            document.getElementById('hud-iterations').textContent  = this.maxIterations;
             document.getElementById('hud-render-time').textContent = this.renderTime + ' ms';
         }
 
@@ -352,10 +446,6 @@
             if (z >= 1e6)  return (z / 1e6).toFixed(2)  + ' M×';
             if (z >= 1e3)  return (z / 1e3).toFixed(2)  + ' K×';
             return z.toFixed(1) + '×';
-        }
-
-        setLoading(on) {
-            document.getElementById('loading').classList.toggle('hidden', !on);
         }
 
         // ──────────── Palette Selector UI ───────────────────────
@@ -375,20 +465,19 @@
                     .join(',');
                 btn.style.background = `linear-gradient(90deg,${stops})`;
 
-                btn.addEventListener('click', () => this.selectPalette(idx, btn));
+                btn.addEventListener('click', () => this.selectPalette(idx, key, btn));
                 container.appendChild(btn);
             });
         }
 
-        selectPalette(idx, btn) {
+        selectPalette(idx, key, btn) {
             this.activePaletteIdx = idx;
-            this.palette = this.palettes[this.paletteKeys[idx]];
+            this.activePaletteName = key;
             document.querySelectorAll('.palette-swatch').forEach(s => s.classList.remove('active'));
             btn.classList.add('active');
             this.scheduleRender();
         }
 
-        // ──────────── Toggle HUD visibility ─────────────────────
         toggleHUD() {
             document.getElementById('hud').classList.toggle('hidden');
             document.getElementById('controls').classList.toggle('hidden');
@@ -398,7 +487,7 @@
         setupEvents() {
             const canvas = this.canvas;
 
-            // ---- Scroll-wheel zoom (centred on cursor) ----
+            // ---- Scroll-wheel zoom ----
             canvas.addEventListener('wheel', (e) => {
                 e.preventDefault();
                 const factor = e.deltaY < 0 ? CONFIG.ZOOM_SPEED : 1 / CONFIG.ZOOM_SPEED;
@@ -407,7 +496,7 @@
 
             // ---- Mouse drag-to-pan ----
             canvas.addEventListener('mousedown', (e) => {
-                if (e.button !== 0) return;
+                if (e.button !== 0) return; // Only left click
                 this.isDragging  = true;
                 this.dragStartPx = e.clientX;
                 this.dragStartPy = e.clientY;
@@ -423,7 +512,16 @@
                 if (this.isDragging) {
                     const dx = e.clientX - this.dragStartPx;
                     const dy = e.clientY - this.dragStartPy;
-                    canvas.style.transform = `translate(${dx}px, ${dy}px)`;
+                    
+                    // WebGL lets us render in real-time as we drag! No CSS transform hack needed.
+                    const sx = this.visibleWidth()  / this.canvas.width;
+                    const sy = this.visibleHeight() / this.canvas.height;
+                    
+                    this.centerX = this.dragCenterX - dx * sx;
+                    // dy points down in screen coords, but up in WebGL viewport coords.
+                    this.centerY = this.dragCenterY + dy * sy;
+                    
+                    this.scheduleRender();
                 } else {
                     this.updateHUD();
                 }
@@ -433,21 +531,13 @@
                 if (!this.isDragging) return;
                 this.isDragging = false;
                 canvas.style.cursor = '';
-                canvas.style.transform = '';
 
                 const dx   = e.clientX - this.dragStartPx;
                 const dy   = e.clientY - this.dragStartPy;
                 const dist = Math.hypot(dx, dy);
 
-                if (dist > CONFIG.CLICK_THRESHOLD) {
-                    // Drag → pan
-                    const sx = this.visibleWidth()  / this.canvas.width;
-                    const sy = this.visibleHeight() / this.canvas.height;
-                    this.centerX = this.dragCenterX - dx * sx;
-                    this.centerY = this.dragCenterY - dy * sy;
-                    this.scheduleRender();
-                } else if (e.button === 0) {
-                    // Click → zoom in
+                // If they clicked without moving much, do a zoom-in
+                if (dist < 5 && e.button === 0) {
                     this.zoomAtPixel(CONFIG.CLICK_ZOOM, e.clientX, e.clientY);
                 }
             });
@@ -484,12 +574,12 @@
                         break;
                     case 'arrowup':
                         e.preventDefault();
-                        this.centerY -= this.visibleHeight() * CONFIG.PAN_FRACTION;
+                        this.centerY += this.visibleHeight() * CONFIG.PAN_FRACTION; // reversed since y-up
                         this.scheduleRender();
                         break;
                     case 'arrowdown':
                         e.preventDefault();
-                        this.centerY += this.visibleHeight() * CONFIG.PAN_FRACTION;
+                        this.centerY -= this.visibleHeight() * CONFIG.PAN_FRACTION; // reversed since y-up
                         this.scheduleRender();
                         break;
                     case 'h':
@@ -498,22 +588,22 @@
                 }
             });
 
-            // ---- Window resize (debounced) ----
+            // ---- Window resize ----
             let resizeTimer;
             window.addEventListener('resize', () => {
                 clearTimeout(resizeTimer);
                 resizeTimer = setTimeout(() => {
                     this.resizeCanvas();
                     this.scheduleRender();
-                }, 150);
+                }, 100);
             });
 
-            // ---- Control-panel buttons ----
+            // ---- Control Buttons ----
             document.getElementById('btn-reset').addEventListener('click',    () => this.reset());
             document.getElementById('btn-zoom-in').addEventListener('click',  () => this.zoomCentre(CONFIG.CLICK_ZOOM));
             document.getElementById('btn-zoom-out').addEventListener('click', () => this.zoomCentre(1 / CONFIG.CLICK_ZOOM));
 
-            // ---- Points-of-interest dropdown ----
+            // ---- Points of Interest Dropdown ----
             document.getElementById('poi-select').addEventListener('change', (e) => {
                 if (e.target.value) {
                     this.jumpTo(e.target.value);
@@ -521,7 +611,7 @@
                 }
             });
 
-            // ---- Auto-fade the shortcuts hint after 6 s ----
+            // ---- Shortcuts Auto-fade ----
             setTimeout(() => {
                 const hint = document.getElementById('shortcuts-hint');
                 if (hint) hint.classList.add('fade-out');
@@ -534,3 +624,4 @@
         new MandelbrotExplorer();
     });
 })();
+

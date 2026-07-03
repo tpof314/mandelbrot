@@ -29,7 +29,7 @@ $$z_{n+1} = z_n^2 + c, \quad z_0 = 0$$
 
 does **not** diverge (i.e., $|z_n|$ remains bounded as $n \to \infty$).
 
-In practice, we iterate up to a maximum number of iterations. If $|z_n| > 2$ at any step, the point is considered to have **escaped** and is colored based on how quickly it escaped. Points that never escape within the iteration limit are colored black — they belong to the Mandelbrot set.
+In practice, we iterate up to a maximum number of iterations. If $|z_n| > 2$ at any step, the point is considered to have **escaped** and is colored based on how quickly it escaped. Points that never escape within the iteration limit are colored black.
 
 ### Smooth Coloring
 
@@ -38,6 +38,17 @@ Rather than using raw integer iteration counts (which produce visible color band
 $$\text{smooth}_n = n - \log_2(\log_2(|z_n|))$$
 
 This produces continuous color gradients across escape boundaries.
+
+### 🚀 Perturbation Theory (Deep Zooming)
+
+Standard 32-bit floats in WebGL pixelate around $10^7$ zoom because the space between adjacent pixels becomes smaller than the float precision. To zoom to **$10^{14}$ (100 trillion)**, we implement **Perturbation Theory**:
+
+1. **CPU Reference Orbit**: We compute the exact center coordinate's orbit using high-precision double numbers (`Number` in JS) on the CPU:
+   $$R_{n+1} = R_n^2 + C_{ref}$$
+2. **GPU Delta Calculation**: Instead of computing absolute coordinates, the GPU computes only the relative offset (difference) $\Delta_n = Z_n - R_n$ for each pixel. The recurrence relation is:
+   $$\Delta_{n+1} = 2 R_n \Delta_n + \Delta_n^2 + d$$
+   where $d = c - C_{ref}$ is the pixel's coordinate offset from the center.
+3. **Orbit Texture Lookup**: The reference orbit $R_n$ is stored in a floating-point texture (`RGBA32F`) and read in the shader using exact pixel fetches (`texelFetch`), allowing real-time rendering.
 
 ---
 
@@ -49,14 +60,14 @@ This project is built entirely with **vanilla web technologies** — no framewor
 |---|---|
 | **HTML5** | Page structure and layout |
 | **CSS3** | Styling, glassmorphism HUD overlay, animations, and responsive design |
-| **JavaScript (ES6+)** | WebGL context initialization, buffer uploads, texture mapping, and event handling |
-| **WebGL 1.0 API** | GPU-accelerated rendering utilizing custom Fragment Shaders for parallel pixel calculations |
-| **GLSL (OpenGL Shading Language)** | Shader program to compute Mandelbrot set escape iterations and smooth coloring at 60 FPS |
+| **JavaScript (ES6+)** | CPU-side reference orbit computation, WebGL context, and event handling |
+| **WebGL 2.0 API** | High-performance, GPU-accelerated rendering utilizing floating-point textures |
+| **GLSL ES 3.00** | Shader program implementing real-time perturbation theory calculations at 60 FPS |
 
 ### Why These Choices?
 
-- **WebGL & GPU Shaders**: The Mandelbrot set requires millions of iterations per frame. Offloading this work to the GPU via fragment shaders allows every pixel to be calculated in parallel, resulting in a 1000x speedup and real-time 60fps interaction during zoom and drag operations.
-- **Dynamic Texture Palettes**: Color gradients are computed on the CPU and uploaded to the GPU as a 1D texture (`2048x1` pixels). The fragment shader uses normalized smooth iteration values to perform extremely fast texture-coordinate lookups.
+- **WebGL 2.0 & GPU Shaders**: By moving calculations from the CPU to WebGL, we parallelize calculations over millions of pixels, achieving a 1000x speedup and real-time 60fps interaction during zoom and drag operations.
+- **Reference Orbit Float Texture**: Using standard WebGL 2.0 `RGBA32F` textures allows us to stream high-precision floating point coordinate data directly to the shader without interpolation loss.
 - **Zero Dependencies**: The entire application runs natively in the browser without any bundlers, compilers, or server setup. Just open `index.html` directly.
 
 ---

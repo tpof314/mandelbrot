@@ -1,7 +1,8 @@
 /* ============================================================
- * Mandelbrot Set Explorer (WebGL Version)
+ * Mandelbrot Set Explorer (WebGL 2.0 - Perturbation Theory)
  * Interactive fractal viewer with smooth coloring, zoom & pan
- * GPU-Accelerated via WebGL for 60fps rendering
+ * GPU-Accelerated via WebGL 2.0 for 60fps rendering at deep zoom
+ * Pushes zoom limit from 5e6 to 1e14 using Perturbation Math
  * ============================================================ */
 
 (() => {
@@ -11,7 +12,7 @@
     const CONFIG = {
         BAILOUT:          4.0,     // |z|² escape threshold
         BASE_ITERATIONS:  300,     // Starting iteration depth
-        MAX_ITERATIONS:   3000,    // Upper bound on WebGL loop iterations
+        MAX_ITERATIONS:   3000,    // Upper bound on WebGL loop iterations (matches texture width)
         ZOOM_SPEED:       1.15,    // Scroll-wheel zoom factor
         CLICK_ZOOM:       2.0,     // Click zoom factor
         PAN_FRACTION:     0.15,    // Arrow-key pan as fraction of view
@@ -20,7 +21,7 @@
         COLOR_SCALE:      24.0,    // Palette index multiplier for texture lookup
         DEFAULT_X:       -0.5,     // Default centre (real)
         DEFAULT_Y:        0.0,     // Default centre (imaginary)
-        MAX_ZOOM:         5e6,     // Capped to prevent float precision pixelation in WebGL
+        MAX_ZOOM:         1e14,    // Advanced limit of double-precision floats on CPU
     };
 
     // ── Palette Definitions (key-colour stops) ──────────────────
@@ -92,68 +93,65 @@
         scepter:  { x: -1.256,    y:  0.02,    zoom: 100  },
     };
 
-    // ── GLSL Shaders ────────────────────────────────────────────
-    const VERTEX_SHADER_SOURCE = `
-        attribute vec2 a_position;
+    // ── GLSL Shaders (WebGL 2.0 - GLSL ES 3.00) ─────────────────
+    const VERTEX_SHADER_SOURCE = `#version 300 es
+        in vec2 a_position;
         void main() {
             gl_Position = vec4(a_position, 0.0, 1.0);
         }
     `;
 
-    const FRAGMENT_SHADER_SOURCE = `
+    const FRAGMENT_SHADER_SOURCE = `#version 300 es
         precision highp float;
 
         uniform vec2 u_resolution;
-        uniform vec2 u_center;
-        uniform float u_zoom;
+        uniform vec2 u_viewport_size;
+        uniform vec2 u_ref_offset;
         uniform int u_max_iterations;
+        uniform int u_ref_escape_iter;
+        uniform sampler2D u_ref_orbit;
         uniform sampler2D u_palette;
         uniform float u_color_scale;
 
+        out vec4 fragColor;
+
         void main() {
-            float aspect = u_resolution.x / u_resolution.y;
-            float visibleWidth = ${CONFIG.BASE_RANGE.toFixed(5)} / u_zoom;
-            float visibleHeight = visibleWidth / aspect;
+            // Coordinate offset d relative to the viewport center
+            vec2 pixel_offset = (gl_FragCoord.xy / u_resolution - 0.5) * u_viewport_size;
+            vec2 d = pixel_offset + u_ref_offset;
 
-            // Map pixel coordinates to the Complex Plane
-            vec2 c = u_center + (gl_FragCoord.xy / u_resolution - 0.5) * vec2(visibleWidth, visibleHeight);
-
-            // Cardioid optimization
-            float q = (c.x - 0.25) * (c.x - 0.25) + c.y * c.y;
-            bool inCardioid = q * (q + (c.x - 0.25)) <= 0.25 * c.y * c.y;
-            // Period-2 bulb optimization
-            bool inBulb = (c.x + 1.0) * (c.x + 1.0) + c.y * c.y <= 0.0625;
-
-            if (inCardioid || inBulb) {
-                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-                return;
-            }
-
-            vec2 z = vec2(0.0);
-            float zr2 = 0.0;
-            float zi2 = 0.0;
-            int iter = 0;
+            vec2 delta = vec2(0.0);
             bool escaped = false;
             float final_i = 0.0;
 
-            // Loop limit must be a constant in WebGL 1.0. We iterate up to a high limit
-            // and break early when we exceed the uniform limit or escape.
+            // Stop iterating when the reference orbit escapes (since it has the highest escape time on screen)
+            int limit = u_ref_escape_iter;
+            if (limit > u_max_iterations) {
+                limit = u_max_iterations;
+            }
+
             for (int i = 0; i < ${CONFIG.MAX_ITERATIONS}; i++) {
-                if (i >= u_max_iterations) {
+                if (i >= limit) {
                     break;
                 }
 
-                float temp = zr2 - zi2 + c.x;
-                z.y = 2.0 * z.x * z.y + c.y;
-                z.x = temp;
+                // Fetch reference orbit position R_i from the texture
+                vec2 R = texelFetch(u_ref_orbit, ivec2(i, 0), 0).xy;
 
-                zr2 = z.x * z.x;
-                zi2 = z.y * z.y;
+                // Perturbation logic:
+                // delta_next = 2 * R * delta + delta^2 + d
+                float A = 2.0 * R.x + delta.x;
+                float B = 2.0 * R.y + delta.y;
+                delta = vec2(delta.x * A - delta.y * B + d.x, delta.y * A + delta.x * B + d.y);
 
-                if (zr2 + zi2 > ${CONFIG.BAILOUT.toFixed(5)}) {
+                // Escape check: |Z_n|^2 = |R_n + delta_n|^2 > bailout
+                vec2 Z = R + delta;
+                float z2 = dot(Z, Z);
+
+                if (z2 > ${CONFIG.BAILOUT.toFixed(5)}) {
                     escaped = true;
-                    // Smooth color calculation: i + 1 - log2(log2(|z|))
-                    float logZn = log(zr2 + zi2) * 0.5;
+                    // Logarithmic smoothing for coloring
+                    float logZn = log(z2) * 0.5;
                     float nu = log(logZn / 0.6931471805599453) / 0.6931471805599453;
                     final_i = float(i) + 1.0 - nu;
                     break;
@@ -161,11 +159,11 @@
             }
 
             if (!escaped) {
-                gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                fragColor = vec4(0.0, 0.0, 0.0, 1.0);
             } else {
-                // Determine cyclic color index mapped to [0.0, 1.0] for the texture
+                // Color lookup from palette texture
                 float u = mod(final_i * u_color_scale, ${CONFIG.PALETTE_SIZE.toFixed(1)}) / ${CONFIG.PALETTE_SIZE.toFixed(1)};
-                gl_FragColor = texture2D(u_palette, vec2(u, 0.5));
+                fragColor = texture(u_palette, vec2(u, 0.5));
             }
         }
     `;
@@ -196,11 +194,11 @@
             // DOM Elements
             this.canvas = document.getElementById('fractal-canvas');
             
-            // Try to initialize WebGL
-            this.gl = this.canvas.getContext('webgl') || this.canvas.getContext('experimental-webgl');
+            // Try to initialize WebGL 2.0
+            this.gl = this.canvas.getContext('webgl2');
             if (!this.gl) {
-                alert('WebGL is not supported by your browser. Falling back to CPU render is not implemented.');
-                throw new Error('WebGL context acquisition failed');
+                alert('WebGL 2.0 is not supported by your browser. Please use a modern browser.');
+                throw new Error('WebGL 2.0 context acquisition failed');
             }
 
             // View state
@@ -220,7 +218,7 @@
             this.mouseX = 0;
             this.mouseY = 0;
 
-            // Rendering / Performance stats
+            // Rendering stats
             this.renderTime  = 0;
             this.needsRender = false;
 
@@ -239,6 +237,12 @@
             // WebGL specific objects
             this.program = null;
             this.paletteTextures = {};
+            this.orbitTexture = null;
+            this.refEscapeIter = CONFIG.BASE_ITERATIONS;
+            this.refX = CONFIG.DEFAULT_X;
+            this.refY = CONFIG.DEFAULT_Y;
+            this.refOffsetRe = 0.0;
+            this.refOffsetIm = 0.0;
 
             // Initial setup
             this.initGL();
@@ -295,13 +299,21 @@
                     gl.TEXTURE_2D, 0, gl.RGB, CONFIG.PALETTE_SIZE, 1, 0,
                     gl.RGB, gl.UNSIGNED_BYTE, this.palettes[key]
                 );
-                // Clamp to edge and use linear filtering
                 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
                 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
                 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
                 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
                 this.paletteTextures[key] = tex;
             }
+
+            // Create the texture for the CPU-computed reference orbit
+            // We use RGBA32F to store exact high-precision float values for the orbit points
+            this.orbitTexture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, this.orbitTexture);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); // exact pixel fetch
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         }
 
         compileShader(type, source) {
@@ -330,8 +342,6 @@
 
         pxToRe(px) { return this.centerX + (px / this.canvas.width  - 0.5) * this.visibleWidth(); }
         pxToIm(py) { 
-            // In WebGL, gl_FragCoord.y starts at bottom, but screen coordinate py starts at top.
-            // So we invert the y-coordinate mapping to match standard cursor/drag space.
             const flippedY = this.canvas.height - py;
             return this.centerY + (flippedY / this.canvas.height - 0.5) * this.visibleHeight(); 
         }
@@ -341,6 +351,126 @@
             this.maxIterations = Math.min(
                 CONFIG.MAX_ITERATIONS,
                 Math.floor(CONFIG.BASE_ITERATIONS + 150 * Math.log2(Math.max(1, this.zoom)))
+            );
+        }
+
+        // ──────────────── CPU Reference Orbit Calculation ────────
+        findBestReference() {
+            const steps = 9;
+            const vw = this.visibleWidth();
+            const vh = this.visibleHeight();
+            
+            let bestX = this.centerX;
+            let bestY = this.centerY;
+            let maxIters = -1;
+            
+            // Try center coordinate first
+            const centerIters = this.getEscapeIterations(this.centerX, this.centerY);
+            if (centerIters === this.maxIterations) {
+                this.refX = this.centerX;
+                this.refY = this.centerY;
+                return;
+            }
+            maxIters = centerIters;
+            
+            // Check grid of coordinates to locate a point with the highest escape time (or inside the set)
+            for (let gy = 0; gy < steps; gy++) {
+                const tY = (gy / (steps - 1) - 0.5) * vh;
+                const py = this.centerY + tY;
+                for (let gx = 0; gx < steps; gx++) {
+                    const tX = (gx / (steps - 1) - 0.5) * vw;
+                    const px = this.centerX + tX;
+                    
+                    const iters = this.getEscapeIterations(px, py);
+                    if (iters > maxIters) {
+                        maxIters = iters;
+                        bestX = px;
+                        bestY = py;
+                        if (iters === this.maxIterations) {
+                            this.refX = px;
+                            this.refY = py;
+                            return;
+                        }
+                    }
+                }
+            }
+            
+            this.refX = bestX;
+            this.refY = bestY;
+        }
+
+        getEscapeIterations(cx, cy) {
+            let x = 0.0, y = 0.0;
+            const maxI = this.maxIterations;
+            
+            // Fast cardioid and period-2 bulb checks to speed up CPU search
+            const q = (cx - 0.25) * (cx - 0.25) + cy * cy;
+            if (q * (q + (cx - 0.25)) <= 0.25 * cy * cy) return maxI;
+            if ((cx + 1.0) * (cx + 1.0) + cy * cy <= 0.0625) return maxI;
+            
+            for (let i = 0; i < maxI; i++) {
+                const x2 = x * x;
+                const y2 = y * y;
+                if (x2 + y2 > 4.0) return i;
+                const nextX = x2 - y2 + cx;
+                const nextY = 2.0 * x * y + cy;
+                x = nextX;
+                y = nextY;
+            }
+            return maxI;
+        }
+
+        computeReferenceOrbit() {
+            const maxI = this.maxIterations;
+            
+            // Find reference point in current view that escapes last
+            this.findBestReference();
+            
+            // Shift offset of reference point from viewport center
+            this.refOffsetRe = this.centerX - this.refX;
+            this.refOffsetIm = this.centerY - this.refY;
+            
+            const orbitData = new Float32Array(CONFIG.MAX_ITERATIONS * 4);
+            let x = 0.0;
+            let y = 0.0;
+            this.refEscapeIter = maxI;
+
+            for (let i = 0; i < maxI; i++) {
+                const idx = i * 4;
+                orbitData[idx]     = x;
+                orbitData[idx + 1] = y;
+                orbitData[idx + 2] = 0.0;
+                orbitData[idx + 3] = 1.0;
+
+                const x2 = x * x;
+                const y2 = y * y;
+
+                if (x2 + y2 > 4.0) {
+                    this.refEscapeIter = i;
+                    // Fill remaining iterations with the escape value to keep texture clean
+                    for (let j = i + 1; j < maxI; j++) {
+                        const jdx = j * 4;
+                        orbitData[jdx]     = x;
+                        orbitData[jdx + 1] = y;
+                        orbitData[jdx + 2] = 0.0;
+                        orbitData[jdx + 3] = 1.0;
+                    }
+                    break;
+                }
+
+                // Compute next step using CPU double precision coordinates
+                const nextX = x2 - y2 + this.refX;
+                const nextY = 2.0 * x * y + this.refY;
+                x = nextX;
+                y = nextY;
+            }
+
+            // Upload the reference orbit data to the GPU texture
+            const gl = this.gl;
+            gl.bindTexture(gl.TEXTURE_2D, this.orbitTexture);
+            gl.texImage2D(
+                gl.TEXTURE_2D, 0, gl.RGBA32F, CONFIG.MAX_ITERATIONS, 1, 0,
+                gl.RGBA, gl.FLOAT, orbitData
             );
         }
 
@@ -356,21 +486,29 @@
             this.needsRender = false;
             const t0 = performance.now();
 
+            // 1. Calculate and upload reference orbit first
+            this.computeReferenceOrbit();
+
             const gl = this.gl;
             gl.useProgram(this.program);
 
             // Bind uniforms
             gl.uniform2f(gl.getUniformLocation(this.program, 'u_resolution'), this.canvas.width, this.canvas.height);
-            gl.uniform2f(gl.getUniformLocation(this.program, 'u_center'), this.centerX, this.centerY);
-            gl.uniformf = gl.uniform1f || gl.uniform1f;
-            gl.uniform1f(gl.getUniformLocation(this.program, 'u_zoom'), this.zoom);
+            gl.uniform2f(gl.getUniformLocation(this.program, 'u_viewport_size'), this.visibleWidth(), this.visibleHeight());
+            gl.uniform2f(gl.getUniformLocation(this.program, 'u_ref_offset'), this.refOffsetRe, this.refOffsetIm);
             gl.uniform1i(gl.getUniformLocation(this.program, 'u_max_iterations'), this.maxIterations);
+            gl.uniform1i(gl.getUniformLocation(this.program, 'u_ref_escape_iter'), this.refEscapeIter);
             gl.uniform1f(gl.getUniformLocation(this.program, 'u_color_scale'), CONFIG.COLOR_SCALE);
 
-            // Bind palette texture
+            // Bind reference orbit texture to Unit 0
             gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.orbitTexture);
+            gl.uniform1i(gl.getUniformLocation(this.program, 'u_ref_orbit'), 0);
+
+            // Bind palette texture to Unit 1
+            gl.activeTexture(gl.TEXTURE1);
             gl.bindTexture(gl.TEXTURE_2D, this.paletteTextures[this.activePaletteName]);
-            gl.uniform1i(gl.getUniformLocation(this.program, 'u_palette'), 0);
+            gl.uniform1i(gl.getUniformLocation(this.program, 'u_palette'), 1);
 
             // Draw full-screen quad
             gl.drawArrays(gl.TRIANGLES, 0, 6);
@@ -381,7 +519,7 @@
 
         // ──────────────────── Zoom ──────────────────────────────
         zoomAtPixel(factor, px, py) {
-            // Cap zoom level to prevent single-precision floating point pixelation
+            // Cap zoom level to prevent double-precision CPU floating point pixelation
             if (factor > 1.0 && this.zoom >= CONFIG.MAX_ZOOM) return;
 
             const re = this.pxToRe(px);
@@ -624,4 +762,3 @@
         new MandelbrotExplorer();
     });
 })();
-

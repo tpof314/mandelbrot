@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mandelbrot Set Explorer</title>
+    <meta name="description" content="Interactive Mandelbrot set fractal explorer with smooth coloring, infinite zoom, drag-to-pan, and multiple color palettes.">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <!-- Fractal Canvas -->
+    <canvas id="fractal-canvas"></canvas>
+
+    <!-- Loading Indicator -->
+    <div id="loading" class="loading-pill hidden">
+        <div class="loading-spinner"></div>
+        <span>Rendering…</span>
+    </div>
+
+    <!-- HUD Info Panel (top-left) -->
+    <div id="hud" class="glass-panel hud-panel">
+        <h1 class="hud-title">
+            <span class="hud-icon">🌀</span> Mandelbrot Explorer
+        </h1>
+        <div class="hud-divider"></div>
+        <div class="hud-grid">
+            <span class="hud-label">Re</span>
+            <span id="hud-re" class="hud-value mono">−0.500000000000</span>
+            <span class="hud-label">Im</span>
+            <span id="hud-im" class="hud-value mono">0.000000000000</span>
+            <span class="hud-label">Zoom</span>
+            <span id="hud-zoom" class="hud-value mono">1.0×</span>
+            <span class="hud-label">Iter</span>
+            <span id="hud-iterations" class="hud-value mono">300</span>
+            <span class="hud-label">Render</span>
+            <span id="hud-render-time" class="hud-value mono">—</span>
+        </div>
+    </div>
+
+    <!-- Controls Panel (bottom-right) -->
+    <div id="controls" class="glass-panel controls-panel">
+        <!-- Palette Selector -->
+        <div class="control-group">
+            <span class="control-label">Palette</span>
+            <div id="palette-selector" class="palette-selector"></div>
+        </div>
+
+        <div class="control-divider"></div>
+
+        <!-- Points of Interest -->
+        <div class="control-group">
+            <span class="control-label">Explore</span>
+            <select id="poi-select" class="poi-select">
+                <option value="">Jump to…</option>
+                <option value="seahorse">Seahorse Valley</option>
+                <option value="elephant">Elephant Valley</option>
+                <option value="spiral">Double Spiral</option>
+                <option value="antenna">Antenna</option>
+                <option value="mini">Mini Mandelbrot</option>
+                <option value="starfish">Starfish</option>
+                <option value="scepter">Scepter Valley</option>
+            </select>
+        </div>
+
+        <div class="control-divider"></div>
+
+        <!-- Action Buttons -->
+        <div class="control-group btn-row">
+            <button id="btn-zoom-in" class="control-btn" title="Zoom In (+ key)">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            </button>
+            <button id="btn-zoom-out" class="control-btn" title="Zoom Out (− key)">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            </button>
+            <button id="btn-reset" class="control-btn reset-btn" title="Reset View (R key)">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2 8a6 6 0 1 1 1.5 3.9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M2 12V8h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>Reset</span>
+            </button>
+        </div>
+    </div>
+
+    <!-- Keyboard Shortcuts Hint -->
+    <div id="shortcuts-hint" class="shortcuts-hint">
+        <span>Scroll to zoom</span>
+        <span class="hint-sep">·</span>
+        <span>Drag to pan</span>
+        <span class="hint-sep">·</span>
+        <span>Click to zoom in</span>
+        <span class="hint-sep">·</span>
+        <span>R to reset</span>
+        <span class="hint-sep">·</span>
+        <span>H to toggle HUD</span>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 An interactive, browser-based Mandelbrot set viewer with automatic coloring, smooth zooming, panning, and real-time exploration — all rendered on an HTML5 Canvas.
 
-![Fractal](https://upload.wikimedia.org/wikipedia/commons/thumb/2/21/Mandel_zoom_00_mandelbrot_set.jpg/320px-Mandel_zoom_00_mandelbrot_set.jpg)
+![Fractal](./imgs/demo.png)
 
 ---
 
@@ -123,9 +123,3 @@ The coloring algorithm works as follows:
 6. Points that never escape are rendered as **black** (they are in the set).
 
 This produces the classic vibrant, continuously-shaded Mandelbrot visualization.
-
----
-
-## 📝 License
-
-This project is open source and available under the [MIT License](LICENSE).
